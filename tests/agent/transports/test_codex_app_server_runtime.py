@@ -7,6 +7,8 @@ covered by a separate live test gated on `codex --version`.
 
 from __future__ import annotations
 
+import sys
+
 import pytest
 
 from hermes_cli.runtime_provider import (
@@ -70,6 +72,20 @@ class TestMaybeApplyCodexAppServerRuntime:
         )
         assert got == "codex_app_server"
 
+    def test_explicit_custom_openai_compatible_endpoint_can_use_codex(self) -> None:
+        """Named OpenAI-compatible routers normalize to provider=custom.
+        Explicit codex_app_server opt-in must still reach the Codex subprocess.
+        """
+        got = _maybe_apply_codex_app_server_runtime(
+            provider="custom",
+            api_mode="chat_completions",
+            model_cfg={
+                "provider": "omniroute",
+                "openai_runtime": "codex_app_server",
+            },
+        )
+        assert got == "codex_app_server"
+
     def test_case_insensitive(self) -> None:
         got = _maybe_apply_codex_app_server_runtime(
             provider="openai",
@@ -101,6 +117,28 @@ class TestMaybeApplyCodexAppServerRuntime:
         assert got == "anthropic_messages", (
             f"provider={provider!r} should not be rerouted to codex_app_server"
         )
+
+
+class TestPlainCustomRuntimeRouting:
+    def test_plain_custom_resolver_applies_codex_runtime_opt_in(self, monkeypatch) -> None:
+        """The top-level custom resolver must not discard the Codex runtime
+        override after the eligibility helper accepts it.
+        """
+        import hermes_cli.runtime_provider as rp
+
+        monkeypatch.setattr(
+            rp,
+            "_get_model_config",
+            lambda: {
+                "provider": "custom",
+                "base_url": "http://127.0.0.1:20128/v1",
+                "openai_runtime": "codex_app_server",
+            },
+        )
+        monkeypatch.setattr(rp, "_try_resolve_from_custom_pool", lambda *a, **k: None)
+        runtime = rp._resolve_openrouter_runtime(requested_provider="custom")
+        assert runtime["provider"] == "custom"
+        assert runtime["api_mode"] == "codex_app_server"
 
 
 class TestCodexAppServerModule:
@@ -287,7 +325,8 @@ class TestSpawnEnvIsolation:
         client._closed = True
 
         cmd = captured["cmd"]
-        assert cmd[:2] == ["codex", "app-server"]
+        assert cmd[1] == "app-server"
+        assert cmd[0].lower().endswith(("codex", "codex.cmd", "codex.bat", "codex.exe"))
         assert 'sandbox_mode="workspace-write"' in cmd
         assert (
             'sandbox_workspace_write.writable_roots=["/users/alice/.hermes/kanban/boards/smoke"]'
@@ -295,6 +334,50 @@ class TestSpawnEnvIsolation:
         )
         assert "sandbox_workspace_write.network_access=false" in cmd
         assert all("danger" not in part for part in cmd)
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific path normalization")
+    def test_kanban_worker_uses_forward_slashes_for_windows_writable_root(self, monkeypatch):
+        """Codex 0.144 rejects backslash-heavy Windows list overrides as a
+        string, not a sequence. Hermes must pass Windows Kanban roots with
+        forward slashes.
+        """
+        import subprocess
+        from agent.transports import codex_app_server as cas
+
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, cmd, *args, **kwargs):
+                captured["cmd"] = list(cmd)
+                self.stdin = None
+                self.stdout = None
+                self.stderr = None
+                self.pid = 1
+                self.returncode = None
+
+            def poll(self):
+                return None
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(subprocess, "Popen", FakePopen)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", "t_smoke")
+        monkeypatch.setenv(
+            "HERMES_KANBAN_DB",
+            r"C:\Users\alice\AppData\Local\hermes\kanban\boards\smoke\kanban.db",
+        )
+
+        client = cas.CodexAppServerClient(codex_bin="codex")
+        client._closed = True
+
+        assert 'sandbox_workspace_write.writable_roots=["C:/Users/alice/AppData/Local/hermes/kanban/boards/smoke"]' in captured["cmd"]
 
 
 class TestSpawnEnvSecretStripping:

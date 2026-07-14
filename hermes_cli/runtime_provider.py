@@ -374,17 +374,22 @@ def _maybe_apply_codex_app_server_runtime(
     `model.openai_runtime: codex_app_server` in config.yaml.
 
     Default behavior is preserved: when the key is unset, "auto", or empty,
-    this function is a no-op. Only providers in {"openai", "openai-codex"}
-    are eligible — other providers (anthropic, openrouter, etc.) cannot be
-    rerouted through codex.
+    this function is a no-op. Only OpenAI/Codex providers are eligible — other
+    providers (anthropic, openrouter, etc.) cannot be rerouted through codex.
 
     Returns the (possibly-rewritten) api_mode."""
     if not model_cfg:
         return api_mode
-    if provider not in {"openai", "openai-codex"}:
-        return api_mode
     runtime = str(model_cfg.get("openai_runtime") or "").strip().lower()
-    if runtime == "codex_app_server":
+    if runtime != "codex_app_server":
+        return api_mode
+    if provider in {"openai", "openai-api", "openai-codex"}:
+        return "codex_app_server"
+    # Named OpenAI-compatible routers resolve to provider="custom" before
+    # this gate. The explicit runtime opt-in is sufficient because Codex owns
+    # the provider endpoint/auth in its own config; do not reroute custom
+    # endpoints unless the user asked for Codex app-server.
+    if provider == "custom" and str(model_cfg.get("provider") or "").strip():
         return "codex_app_server"
     return api_mode
 
@@ -1169,13 +1174,22 @@ def _resolve_openrouter_runtime(
     if effective_provider == "custom" and not api_key and not _is_openrouter_url:
         api_key = "no-key-required"
 
-    return {
-        "provider": effective_provider,
-        "api_mode": _resolve_plain_custom_api_mode(model_cfg, base_url)
+    resolved_api_mode = (
+        _resolve_plain_custom_api_mode(model_cfg, base_url)
         if effective_provider == "custom"
         else _parse_api_mode(model_cfg.get("api_mode"))
         or _detect_api_mode_for_url(base_url)
-        or "chat_completions",
+        or "chat_completions"
+    )
+    resolved_api_mode = _maybe_apply_codex_app_server_runtime(
+        provider=effective_provider,
+        api_mode=resolved_api_mode,
+        model_cfg=model_cfg,
+    )
+
+    return {
+        "provider": effective_provider,
+        "api_mode": resolved_api_mode,
         "base_url": base_url,
         "api_key": api_key,
         "source": source,

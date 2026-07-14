@@ -19,10 +19,12 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+
 from typing import Any, Optional
 
 from tools.environments.local import hermes_subprocess_env
@@ -30,6 +32,28 @@ from tools.environments.local import hermes_subprocess_env
 # Default minimum codex version we test against. The PR sets this from the
 # `codex --version` parsed at install time; bumping is a one-line change here.
 MIN_CODEX_VERSION = (0, 125, 0)
+
+
+def resolve_codex_binary(codex_bin: str = "codex", *, env: Optional[dict[str, str]] = None) -> str:
+    """Return an executable Codex CLI path for the current spawn environment.
+
+    On Windows, subprocess with a custom env does not reliably resolve npm
+    command shims from the bare name. Resolve against the same PATH that will
+    be used for the child so nvm/npm installs such as codex.cmd work from
+    gateway, cron, and specialist worker contexts.
+    """
+    if os.path.isabs(codex_bin) or os.sep in codex_bin or (os.altsep and os.altsep in codex_bin):
+        return codex_bin
+    search_path = (env or os.environ).get("PATH")
+    found = shutil.which(codex_bin, path=search_path)
+    if found:
+        return found
+    if os.name == "nt" and not codex_bin.lower().endswith((".cmd", ".bat", ".exe")):
+        for suffix in (".cmd", ".bat", ".exe"):
+            found = shutil.which(codex_bin + suffix, path=search_path)
+            if found:
+                return found
+    return codex_bin
 
 
 @dataclass
@@ -92,6 +116,8 @@ class CodexAppServerClient:
             spawn_env.update(env)
         if codex_home:
             spawn_env["CODEX_HOME"] = codex_home
+        codex_bin = resolve_codex_binary(codex_bin, env=spawn_env)
+        self._codex_bin = codex_bin
 
         app_server_args = list(extra_args or [])
         # Kanban workers must be able to write their handoff/status back to
@@ -112,12 +138,18 @@ class CodexAppServerClient:
                     ),
                 )
             )
+            # Codex parses `-c sandbox_workspace_write.writable_roots=[...]`
+            # before TOML unescaping. Native Windows paths with backslashes can
+            # be misclassified as a single string value instead of a sequence
+            # ("expected a sequence"), so pass Windows paths with forward
+            # slashes. Win32 APIs and Codex both accept this form.
+            kanban_root_arg = os.path.normpath(kanban_root).replace("\\", "/")
             app_server_args.extend(
                 [
                     "-c",
                     'sandbox_mode="workspace-write"',
                     "-c",
-                    f'sandbox_workspace_write.writable_roots=["{kanban_root}"]',
+                    f'sandbox_workspace_write.writable_roots=["{kanban_root_arg}"]',
                     "-c",
                     "sandbox_workspace_write.network_access=false",
                 ]
@@ -127,6 +159,9 @@ class CodexAppServerClient:
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.
         spawn_env.setdefault("RUST_LOG", "warn")
 
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -134,6 +169,7 @@ class CodexAppServerClient:
             stderr=subprocess.PIPE,
             bufsize=0,
             env=spawn_env,
+            **popen_kwargs,
         )
         self._next_id = 1
         self._pending: dict[int, _Pending] = {}
@@ -385,19 +421,28 @@ def check_codex_binary(
     """Verify codex CLI is installed and meets minimum version.
 
     Returns (ok, message). Used by setup wizard and runtime startup."""
+    spawn_env = hermes_subprocess_env(inherit_credentials=True)
+    resolved_bin = resolve_codex_binary(codex_bin, env=spawn_env)
     try:
+        run_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.run(
-            [codex_bin, "--version"],
+            [resolved_bin, "--version"],
             capture_output=True,
             text=True,
             timeout=10,
             stdin=subprocess.DEVNULL,
+            env=spawn_env,
+            **run_kwargs,
         )
     except FileNotFoundError:
         return False, (
             f"codex CLI not found at {codex_bin!r}. Install with: "
             f"npm i -g @openai/codex"
         )
+    except OSError as exc:
+        return False, f"codex CLI at {resolved_bin!r} could not be executed: {exc}"
     except subprocess.TimeoutExpired:
         return False, "codex --version timed out"
     if proc.returncode != 0:

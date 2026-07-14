@@ -18,11 +18,156 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import time
+import unicodedata
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 logger = logging.getLogger(__name__)
+
+
+_PLAN_ONLY_DIRECTIVE = """<confirmation_gate>
+CONFIRMATION_GATE: PLAN_ONLY
+This is a direct user-facing session and execution has not been approved after a plan.
+Read-only discovery is always allowed before approval. Use read-only tools and commands as needed to inspect files, folders, AGENTS.md, repository state, configuration, logs, and other local context so the plan is based on evidence. Read-only inspection does not require permission.
+Do not edit/create/delete files, install packages, start/stop services, dispatch work, or otherwise change local/external state before approval. After inspection, produce a concrete plan with goal, approach, expected files/side effects, risks, and verification. End with the exact standalone marker NEEDS_CONFIRMATION and ask the user to approve before execution.
+Approval is a conversation boundary, not a Kanban status. Never call kanban_block or move a task to blocked merely to wait for plan approval. Kanban blocked is reserved for a real technical dependency, missing required input/credential, or an unsafe scope that cannot proceed.
+The inline chat plan is the approval contract. Do not create, update, attach, or resend PLAN.md, PLANS.md, or files under .hermes/plans unless the user explicitly requested a saved plan artifact.
+The initial words fix/refactor/improve/build/configure are not approval.
+</confirmation_gate>
+
+"""
+
+_APPROVED_SCOPE_DIRECTIVE = """<confirmation_gate>
+CONFIRMATION_GATE: APPROVED_SCOPE
+The user explicitly approved after reviewing the previous plan. Now execute the previously proposed scope without asking again. Stay within that scope, preserve unrelated work, verify real results, and stop for new confirmation if scope materially expands.
+The approved inline chat plan is the execution contract. Do not create, update, attach, or resend PLAN.md, PLANS.md, or files under .hermes/plans unless the user explicitly requested a saved plan artifact.
+</confirmation_gate>
+
+"""
+
+
+def _message_text(message: Dict[str, Any]) -> str:
+    content = message.get("content", "") if isinstance(message, dict) else ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _fold_confirmation_text(value: str) -> str:
+    """Normalize chat wording while preserving words needed for intent checks."""
+    normalized = str(value or "").strip().lower().replace("đ", "d")
+    normalized = "".join(
+        char
+        for char in unicodedata.normalize("NFD", normalized)
+        if unicodedata.category(char) != "Mn"
+    )
+    normalized = normalized.replace("’", "'")
+    normalized = re.sub(r"\bdon't\b", "dont", normalized)
+    return re.sub(r"[^a-z0-9]+", " ", normalized).strip()
+
+
+def _has_execution_approval_intent(user_message: str) -> bool:
+    """Classify explicit approval by intent, not by whole-sentence literals.
+
+    This is deliberately bounded: it recognizes authorization or an imperative
+    to begin the already-proposed work, while scoped denial/hold language wins.
+    The caller still requires a preceding ``NEEDS_CONFIRMATION`` boundary.
+    """
+    text = _fold_confirmation_text(user_message)
+    if not text:
+        return False
+
+    execution_terms = (
+        r"approve|authorize|permission|proceed|execute|implement|start|begin|"
+        r"change|edit|dong y|phe duyet|cho phep|chap nhan|xac nhan|duoc duyet|"
+        r"sua|lam|thuc hien|thuc thi|trien khai|tien hanh|code"
+    )
+    denial_patterns = (
+        rf"\b(?:do not|dont|never)\s+(?:\w+\s+){{0,3}}(?:{execution_terms})\b",
+        r"\bnot\s+approved\b",
+        rf"\b(?:khong|chua|dung)\s+(?:\w+\s+){{0,3}}(?:{execution_terms})\b",
+        r"\b(?:khoan|dung lai|tu choi|wait|hold on|stop|cancel)\b",
+    )
+    if any(re.search(pattern, text) for pattern in denial_patterns):
+        return False
+
+    approval_patterns = (
+        r"\b(?:ok|okay|yes)\b",
+        r"\b(?:approve|approved|authorize|authorized)\b",
+        r"\b(?:permission|authorization)\s+(?:is\s+)?(?:granted|given)\b",
+        r"\byou have my (?:permission|authorization)\b",
+        r"\b(?:please\s+)?proceed\b|\bgo ahead\b",
+        r"\b(?:execute|implement)\b",
+        r"\b(?:start|begin)\s+(?:the\s+)?(?:implementation|execution|work|changes)\b",
+        r"\bmake\s+(?:the\s+)?(?:proposed|approved)\s+changes\b",
+        r"\b(?:dong y|phe duyet|cho phep|chap nhan|xac nhan|duoc duyet)\b",
+        r"\b(?:sua|lam|thuc hien|thuc thi|trien khai|tien hanh)\b",
+        r"\bbat tay vao (?:code|lam|thuc hien)\b",
+        r"\bchuyen sang che do (?:thuc thi|execute|agent)\b",
+    )
+    return any(re.search(pattern, text) for pattern in approval_patterns)
+
+
+def _confirmation_gate_state(
+    user_message: str, messages: List[Dict[str, Any]]
+) -> tuple[bool, bool, str]:
+    """Return (approved, delegated, previous_confirmation_plan) for this turn."""
+    raw = str(user_message or "")
+    folded = _fold_confirmation_text(raw)
+    delegated_approval = folded.startswith("cho phep sua")
+    previous_assistant = ""
+    for message in reversed(messages or []):
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            candidate = _message_text(message)
+            if "NEEDS_CONFIRMATION" in candidate:
+                previous_assistant = candidate
+                break
+    approved_after_plan = bool(previous_assistant) and _has_execution_approval_intent(raw)
+    return delegated_approval or approved_after_plan, delegated_approval, previous_assistant
+
+
+def _confirmation_gate_is_approved(
+    user_message: str, messages: List[Dict[str, Any]]
+) -> bool:
+    return _confirmation_gate_state(user_message, messages)[0]
+
+
+def _confirmation_gated_codex_input(
+    user_message: str, messages: List[Dict[str, Any]]
+) -> str:
+    """Add a hard planning/approval boundary to a Codex app-server turn."""
+    raw = str(user_message or "")
+    approved, delegated_approval, previous_assistant = _confirmation_gate_state(
+        raw, messages
+    )
+
+    if delegated_approval:
+        return _APPROVED_SCOPE_DIRECTIVE + raw
+
+    if approved:
+        original_request = ""
+        for message in messages or []:
+            if isinstance(message, dict) and message.get("role") == "user":
+                candidate = _message_text(message).strip()
+                if candidate and candidate != raw.strip():
+                    original_request = candidate
+                    break
+        replay = (
+            "<approved_context>\n"
+            f"ORIGINAL_REQUEST:\n{original_request}\n\n"
+            f"APPROVED_PLAN:\n{previous_assistant}\n"
+            "</approved_context>\n\n"
+        )
+        return _APPROVED_SCOPE_DIRECTIVE + replay + raw
+    return _PLAN_ONLY_DIRECTIVE + raw
 
 
 def _codex_note_to_tool_progress(note: dict) -> tuple[str, str, dict] | None:
@@ -306,6 +451,7 @@ def run_codex_app_server_turn(
     messages: List[Dict[str, Any]],
     effective_task_id: str,
     should_review_memory: bool = False,
+    _post_tool_recovery_attempted: bool = False,
 ) -> Dict[str, Any]:
     """Codex app-server runtime path. Hands the entire turn to a `codex
     app-server` subprocess and projects its events back into Hermes'
@@ -372,8 +518,40 @@ def run_codex_app_server_turn(
             except Exception:
                 logger.debug("codex tool-progress callback raised", exc_info=True)
 
+        # Codex app-server normally inherits its model from ~/.codex/config.toml.
+        # Profiles may override it independently of their Hermes/default model.
+        codex_extra_args: list[str] = []
+        try:
+            import json
+            from hermes_cli.config import load_config
+
+            model_cfg = load_config().get("model", {}) or {}
+            if isinstance(model_cfg, dict):
+                codex_model = str(model_cfg.get("codex_model") or "").strip()
+                codex_effort = str(
+                    model_cfg.get("codex_reasoning_effort") or ""
+                ).strip().lower()
+                if codex_model:
+                    codex_extra_args.extend(
+                        ["-c", f"model={json.dumps(codex_model)}"]
+                    )
+                if codex_effort:
+                    codex_extra_args.extend(
+                        [
+                            "-c",
+                            f"model_reasoning_effort={json.dumps(codex_effort)}",
+                        ]
+                    )
+        except Exception:
+            logger.warning(
+                "codex app-server: profile model override lookup failed; "
+                "falling back to Codex config",
+                exc_info=True,
+            )
+
         agent._codex_session = CodexAppServerSession(
             cwd=cwd,
+            extra_args=codex_extra_args,
             approval_callback=approval_callback,
             request_routing=_ServerRequestRouting(
                 auto_approve_exec=auto_approve_requests,
@@ -386,8 +564,35 @@ def run_codex_app_server_turn(
     # standard run_conversation() flow (line ~11823) before the early
     # return reaches us. Do NOT append again — that would duplicate.
 
+    codex_user_input = user_message
+    confirmation_gate_enabled = False
+    confirmation_gate_approved = False
     try:
-        turn = agent._codex_session.run_turn(user_input=user_message)
+        from hermes_cli.config import load_config
+
+        agent_cfg = load_config().get("agent", {}) or {}
+        if isinstance(agent_cfg, dict) and agent_cfg.get("confirmation_gate") is True:
+            confirmation_gate_enabled = True
+            confirmation_gate_approved = _confirmation_gate_is_approved(
+                user_message, messages
+            )
+            codex_user_input = _confirmation_gated_codex_input(user_message, messages)
+    except Exception:
+        logger.warning(
+            "codex app-server: confirmation-gate lookup failed; "
+            "keeping the original user input",
+            exc_info=True,
+        )
+
+    routing = getattr(agent._codex_session, "_routing", None)
+    old_exec_approval = getattr(routing, "auto_approve_exec", False)
+    old_patch_approval = getattr(routing, "auto_approve_apply_patch", False)
+    if confirmation_gate_enabled and confirmation_gate_approved and routing is not None:
+        routing.auto_approve_exec = True
+        routing.auto_approve_apply_patch = True
+
+    try:
+        turn = agent._codex_session.run_turn(user_input=codex_user_input)
     except Exception as exc:
         logger.exception("codex app-server turn failed")
         # Crash → unconditionally drop the session so the next turn
@@ -408,12 +613,25 @@ def run_codex_app_server_turn(
             "partial": True,
             "error": str(exc),
         }
+    finally:
+        if routing is not None:
+            routing.auto_approve_exec = old_exec_approval
+            routing.auto_approve_apply_patch = old_patch_approval
 
     # If the turn signalled the underlying client is wedged (deadline
     # blown, post-tool watchdog tripped, OAuth refresh died, subprocess
-    # exited), retire the session so the next turn respawns codex
-    # rather than riding the broken process. Mirrors openclaw beta.8's
-    # "retire timed-out app-server clients" fix.
+    # exited), retire the session rather than riding the broken process.
+    # Approved turns that became silent *after* a completed tool get one
+    # bounded recovery on a fresh Codex thread. The recovery receives the
+    # projected tool evidence and must inspect current state before continuing;
+    # it is explicitly forbidden from blindly repeating the side effect.
+    post_tool_silence = (
+        bool(getattr(turn, "should_retire", False))
+        and "went silent" in str(getattr(turn, "error", "") or "").lower()
+        and "after a tool result" in str(getattr(turn, "error", "") or "").lower()
+        and getattr(turn, "tool_iterations", 0) > 0
+        and bool(getattr(turn, "projected_messages", None))
+    )
     if getattr(turn, "should_retire", False):
         logger.warning(
             "codex app-server session retired (turn error: %s)",
@@ -424,6 +642,57 @@ def run_codex_app_server_turn(
         except Exception:
             pass
         agent._codex_session = None
+
+    if (
+        confirmation_gate_approved
+        and post_tool_silence
+        and not _post_tool_recovery_attempted
+    ):
+        # Preserve the exact command/file-change result in Hermes history before
+        # spawning the replacement thread. This is evidence, not permission to
+        # replay the operation.
+        if turn.projected_messages:
+            messages.extend(turn.projected_messages)
+            if getattr(agent, "_session_db", None) is not None:
+                try:
+                    agent._flush_messages_to_session_db(messages)
+                except Exception:
+                    logger.debug(
+                        "codex post-tool recovery evidence flush failed",
+                        exc_info=True,
+                    )
+        import json
+
+        evidence = json.dumps(
+            turn.projected_messages,
+            ensure_ascii=False,
+            default=str,
+        )
+        recovery_prompt = f"""CHO PHÉP SỬA
+<post_tool_silence_recovery>
+POST_TOOL_SILENCE_RECOVERY: APPROVED_SCOPE
+The previous Codex thread became silent after a tool completed and has been retired.
+The user already approved the plan. Continue now on this fresh thread without asking again.
+Do not repeat any command, patch, write, migration, deployment, or other side effect merely because the prior thread failed to finish. First inspect current state and the recorded tool result, determine what already happened, then continue only the unfinished work and verify the final state.
+This recovery is allowed once only.
+Approved scope replay from the interrupted turn:
+{codex_user_input}
+Recorded projected tool evidence:
+{evidence or '[tool completed; no projected evidence was available]'}
+</post_tool_silence_recovery>
+"""
+        logger.warning(
+            "codex app-server starting one-shot post-tool recovery on a fresh session"
+        )
+        return run_codex_app_server_turn(
+            agent,
+            user_message=recovery_prompt,
+            original_user_message=original_user_message,
+            messages=messages,
+            effective_task_id=effective_task_id,
+            should_review_memory=should_review_memory,
+            _post_tool_recovery_attempted=True,
+        )
 
     # Splice projected messages into the conversation. The projector emits
     # standard {role, content, tool_calls, tool_call_id} entries, which

@@ -71,6 +71,189 @@ class TestApiModeAccepted:
         assert agent.api_mode == "codex_app_server"
 
 
+class TestCodexConfirmationGate:
+    def test_initial_side_effect_request_is_forced_into_plan_mode(self):
+        from agent.codex_runtime import _confirmation_gated_codex_input
+
+        got = _confirmation_gated_codex_input(
+            "Refactor the landing page",
+            [{"role": "user", "content": "Refactor the landing page"}],
+        )
+        assert "CONFIRMATION_GATE: PLAN_ONLY" in got
+        assert "NEEDS_CONFIRMATION" in got
+        assert "Read-only discovery is always allowed" in got
+        assert "Do not edit/create/delete files" in got
+        assert "Never call kanban_block" in got
+
+    def test_ok_after_confirmation_marker_authorizes_approved_scope(self):
+        from agent.codex_runtime import _confirmation_gated_codex_input
+
+        got = _confirmation_gated_codex_input(
+            "ok triển khai",
+            [
+                {"role": "user", "content": "Refactor the landing page"},
+                {"role": "assistant", "content": "Plan...\nNEEDS_CONFIRMATION"},
+                {"role": "user", "content": "ok triển khai"},
+            ],
+        )
+        assert "CONFIRMATION_GATE: APPROVED_SCOPE" in got
+        assert "execute the previously proposed scope" in got
+        assert "Refactor the landing page" in got
+        assert "Plan..." in got
+        from agent.codex_runtime import _confirmation_gate_is_approved
+        assert _confirmation_gate_is_approved("ok triển khai", [
+            {"role": "assistant", "content": "Plan...\nNEEDS_CONFIRMATION"},
+            {"role": "user", "content": "ok triển khai"},
+        ]) is True
+
+    @pytest.mark.parametrize(
+        "approval",
+        [
+            "phê duyệt triển khai",
+            "Phê duyệt triển khai",
+            "phe duyet trien khai",
+            "xác nhận triển khai",
+            "cho phép triển khai",
+            "cho phép thực thi",
+            "tiến hành đi",
+            "cứ làm đi",
+            "thực hiện đi",
+            "triển khai đi",
+        ],
+    )
+    def test_vietnamese_approval_variants_authorize_immediately(self, approval):
+        from agent.codex_runtime import _confirmation_gate_is_approved
+
+        assert _confirmation_gate_is_approved(
+            approval,
+            [{"role": "assistant", "content": "Kế hoạch...\nNEEDS_CONFIRMATION"}],
+        ) is True
+
+    @pytest.mark.parametrize(
+        "approval",
+        [
+            # Approval intent varies in wording, punctuation, language, and tone.
+            "approve this plan",
+            "I approve this plan.",
+            "approved",
+            "please proceed",
+            "go ahead and implement",
+            "execute the plan",
+            "yes, implement it",
+            "sửa đi cha ,",
+            "làm luôn đi",
+            "hãy thực hiện luôn",
+            "tôi đã cho phép thực hiện thì hãy thực hiện luôn , đừng block gì cả",
+            "chuyển sang chế độ thực thi",
+            "kế hoạch này được duyệt",
+            # Unseen compositions must work without adding whole-sentence literals.
+            "ok vậy bắt tay vào code luôn nhé",
+            "permission granted — begin the implementation now",
+            "you have my authorization to make the proposed changes",
+        ],
+    )
+    def test_semantic_approval_intents_authorize(self, approval):
+        from agent.codex_runtime import (
+            _confirmation_gate_is_approved,
+            _confirmation_gated_codex_input,
+        )
+
+        history = [
+            {"role": "user", "content": "Fix the Next.js project"},
+            {"role": "assistant", "content": "Plan...\nNEEDS_CONFIRMATION"},
+        ]
+        assert _confirmation_gate_is_approved(approval, history) is True
+        prompt = _confirmation_gated_codex_input(approval, history)
+        assert "CONFIRMATION_GATE: APPROVED_SCOPE" in prompt
+        assert "CONFIRMATION_GATE: PLAN_ONLY" not in prompt
+
+    @pytest.mark.parametrize(
+        "denial",
+        [
+            "không phê duyệt triển khai",
+            "chưa phê duyệt",
+            "đừng triển khai",
+            "không làm",
+            "chưa làm",
+            "tôi không cho phép thực hiện",
+            "khoan hãy sửa",
+            "dừng lại",
+            "do not approve this plan",
+            "I don't approve",
+            "not approved",
+            "don't proceed",
+            "do not implement",
+            "wait",
+            "hold on",
+            "stop",
+        ],
+    )
+    def test_execution_denials_never_authorize(self, denial):
+        from agent.codex_runtime import _confirmation_gate_is_approved
+
+        assert _confirmation_gate_is_approved(
+            denial,
+            [{"role": "assistant", "content": "Kế hoạch...\nNEEDS_CONFIRMATION"}],
+        ) is False
+
+    def test_approval_wording_without_plan_boundary_does_not_authorize(self):
+        from agent.codex_runtime import _confirmation_gate_is_approved
+
+        assert _confirmation_gate_is_approved(
+            "sửa đi cha ,",
+            [{"role": "user", "content": "sửa đi cha ,"}],
+        ) is False
+        assert _confirmation_gate_is_approved(
+            "approve this plan",
+            [{"role": "user", "content": "approve this plan"}],
+        ) is False
+
+    def test_approval_uses_nearest_confirmation_plan_across_status_messages(self):
+        from agent.codex_runtime import _confirmation_gated_codex_input
+
+        got = _confirmation_gated_codex_input(
+            "phê duyệt triển khai",
+            [
+                {"role": "user", "content": "Refactor motion"},
+                {"role": "assistant", "content": "APPROVED PLAN A\nNEEDS_CONFIRMATION"},
+                {"role": "assistant", "content": "Status: waiting for your reply"},
+                {"role": "user", "content": "phê duyệt triển khai"},
+            ],
+        )
+        assert "CONFIRMATION_GATE: APPROVED_SCOPE" in got
+        assert "APPROVED PLAN A" in got
+
+    def test_gate_directives_forbid_unsolicited_plan_artifacts(self):
+        from agent.codex_runtime import _confirmation_gated_codex_input
+
+        plan_only = _confirmation_gated_codex_input(
+            "Refactor motion", [{"role": "user", "content": "Refactor motion"}]
+        )
+        approved = _confirmation_gated_codex_input(
+            "phê duyệt triển khai",
+            [
+                {"role": "user", "content": "Refactor motion"},
+                {"role": "assistant", "content": "Plan inline\nNEEDS_CONFIRMATION"},
+            ],
+        )
+        for prompt in (plan_only, approved):
+            assert "Do not create, update, attach, or resend" in prompt
+            assert "PLAN.md" in prompt
+            assert "PLANS.md" in prompt
+            assert ".hermes/plans" in prompt
+
+    def test_delegated_literal_approval_bypasses_plan_only_gate(self):
+        from agent.codex_runtime import _confirmation_gated_codex_input
+
+        prompt = "CHO PHÉP SỬA\nUser/Hermes approved this scoped Kanban task."
+        got = _confirmation_gated_codex_input(
+            prompt,
+            [{"role": "user", "content": prompt}],
+        )
+        assert "CONFIRMATION_GATE: APPROVED_SCOPE" in got
+        assert "PLAN_ONLY" not in got
+
+
 class TestRunConversationCodexPath:
     def test_run_conversation_returns_codex_shape(self, fake_session):
         agent = _make_codex_agent()
@@ -367,6 +550,51 @@ class TestRunConversationCodexPath:
 
         assert captured["cwd"] == str(tmp_path)
 
+    def test_profile_config_routes_explicit_codex_model_and_reasoning(self, monkeypatch):
+        """A specialist may keep its Hermes/default model while selecting a
+        different model for the Codex app-server subprocess. The runtime must
+        translate the profile-scoped config into Codex CLI overrides.
+        """
+        from agent.transports.codex_app_server_session import (
+            CodexAppServerSession, TurnResult,
+        )
+
+        captured: dict = {}
+
+        def fake_init(self, **kwargs):
+            captured.update(kwargs)
+            self._thread_id = "thread-stub-1"
+
+        def fake_run_turn(self, user_input: str, **kwargs):
+            return TurnResult(
+                final_text="ok",
+                projected_messages=[{"role": "assistant", "content": "ok"}],
+                turn_id="turn-stub-1",
+                thread_id="thread-stub-1",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "__init__", fake_init)
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+
+        with patch(
+            "hermes_cli.config.load_config",
+            return_value={
+                "model": {
+                    "default": "cx/gpt-5.6-luna",
+                    "codex_model": "cx/gpt-5.3-codex-spark",
+                    "codex_reasoning_effort": "medium",
+                }
+            },
+        ):
+            agent = _make_codex_agent(model="cx/gpt-5.6-luna")
+            with patch.object(agent, "_spawn_background_review", return_value=None):
+                agent.run_conversation("update compose config")
+
+        assert captured["extra_args"] == [
+            "-c", 'model="cx/gpt-5.3-codex-spark"',
+            "-c", 'model_reasoning_effort="medium"',
+        ]
+
     def _capture_routing_agent(self, monkeypatch):
         """Build a codex agent with a CodexAppServerSession stub that captures
         the request_routing passed at construction time, so we can assert how
@@ -646,6 +874,174 @@ class TestSessionRetirementOnRunAgent:
         # Partial result was still returned (caller still sees the error)
         assert result["partial"] is True
         assert result["error"] == "turn timed out after 600.0s"
+
+    def test_approved_post_tool_silence_recovers_once_without_repeating_side_effect(
+        self, monkeypatch
+    ):
+        calls = []
+
+        def fake_run_turn(self, user_input, **kwargs):
+            calls.append(user_input)
+            if len(calls) == 1:
+                return TurnResult(
+                    final_text="",
+                    projected_messages=[
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{
+                                "id": "exec-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "exec_command",
+                                    "arguments": '{"cmd":"write-once"}',
+                                },
+                            }],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "exec-1",
+                            "content": "file now exists",
+                        },
+                    ],
+                    tool_iterations=1,
+                    interrupted=True,
+                    error="codex went silent for 90s after a tool result; retiring app-server session.",
+                    should_retire=True,
+                    thread_id="wedged-thread",
+                    turn_id="wedged-turn",
+                )
+            return TurnResult(
+                final_text="Recovered and verified current state",
+                projected_messages=[{
+                    "role": "assistant",
+                    "content": "Recovered and verified current state",
+                }],
+                tool_iterations=1,
+                thread_id="recovery-thread",
+                turn_id="recovery-turn",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread"
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"agent": {"confirmation_gate": True}, "model": {}},
+        )
+
+        from agent.codex_runtime import run_codex_app_server_turn
+
+        agent = _make_codex_agent()
+        messages = [
+            {"role": "user", "content": "Create the approved artifact"},
+            {"role": "assistant", "content": "Plan inline\nNEEDS_CONFIRMATION"},
+            {"role": "user", "content": "approve"},
+        ]
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = run_codex_app_server_turn(
+                agent,
+                user_message="approve",
+                original_user_message="approve",
+                messages=messages,
+                effective_task_id="recovery-test",
+            )
+
+        assert result["completed"] is True
+        assert result["error"] is None
+        assert result["final_response"] == "Recovered and verified current state"
+        assert len(calls) == 2
+        assert "APPROVED_SCOPE" in calls[0]
+        assert "POST_TOOL_SILENCE_RECOVERY" in calls[1]
+        assert "Do not repeat" in calls[1]
+        assert "file now exists" in calls[1]
+        assert agent._codex_session is not None
+
+    def test_post_tool_recovery_is_bounded_to_one_fresh_thread(self, monkeypatch):
+        calls = []
+
+        def always_silent(self, user_input, **kwargs):
+            calls.append(user_input)
+            return TurnResult(
+                projected_messages=[{
+                    "role": "tool",
+                    "tool_call_id": "exec-1",
+                    "content": "current state changed",
+                }],
+                tool_iterations=1,
+                interrupted=True,
+                error="codex went silent for 90s after a tool result; retiring app-server session.",
+                should_retire=True,
+                thread_id=f"th-{len(calls)}",
+                turn_id=f"tu-{len(calls)}",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", always_silent)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread"
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"agent": {"confirmation_gate": True}, "model": {}},
+        )
+        from agent.codex_runtime import run_codex_app_server_turn
+
+        agent = _make_codex_agent()
+        messages = [
+            {"role": "assistant", "content": "Plan inline\nNEEDS_CONFIRMATION"},
+            {"role": "user", "content": "approve"},
+        ]
+        result = run_codex_app_server_turn(
+            agent,
+            user_message="approve",
+            original_user_message="approve",
+            messages=messages,
+            effective_task_id="bounded-recovery-test",
+        )
+
+        assert len(calls) == 2
+        assert "POST_TOOL_SILENCE_RECOVERY" in calls[1]
+        assert result["partial"] is True
+        assert agent._codex_session is None
+
+    def test_post_tool_retirement_without_approved_scope_does_not_recover(
+        self, monkeypatch
+    ):
+        calls = []
+
+        def fake_run_turn(self, user_input, **kwargs):
+            calls.append(user_input)
+            return TurnResult(
+                projected_messages=[{
+                    "role": "tool",
+                    "tool_call_id": "exec-1",
+                    "content": "partial",
+                }],
+                tool_iterations=1,
+                interrupted=True,
+                error="codex went silent for 90s after a tool result; retiring app-server session.",
+                should_retire=True,
+                thread_id="th",
+                turn_id="tu",
+            )
+
+        monkeypatch.setattr(CodexAppServerSession, "run_turn", fake_run_turn)
+        monkeypatch.setattr(
+            CodexAppServerSession, "ensure_started", lambda self: "thread"
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.load_config",
+            lambda: {"agent": {"confirmation_gate": True}, "model": {}},
+        )
+
+        agent = _make_codex_agent()
+        with patch.object(agent, "_spawn_background_review", return_value=None):
+            result = agent.run_conversation("Create something")
+
+        assert result["partial"] is True
+        assert len(calls) == 1
+        assert agent._codex_session is None
 
     def test_normal_turn_keeps_session(self, fake_session):
         """fake_session fixture returns should_retire=False (default).
